@@ -48,6 +48,45 @@ public final class Main extends JFrame {
     private final JButton changeConfigButton = new RoundedButton("Change", BUTTON_RADIUS);
     private boolean configBusy = false;
     private SwingWorker<List<CreoInstallation>, String> activeScan;
+    private boolean managedMode = false;
+
+    void enableManagedMode() {
+
+        managedMode = true;
+
+        changeConfigButton.setVisible(false);
+
+        configDirectoryField.setEditable(false);
+
+        configDirectoryField.setText(
+                "Managed by administrator"
+        );
+
+        configDirectoryField.setToolTipText(null);
+    }
+
+    void refreshAfterRemoteChange() {
+
+        if (!isDisplayable()) {
+            return;
+        }
+
+        if (configBusy) {
+
+            javax.swing.Timer retry
+                    = new javax.swing.Timer(
+                            500,
+                            e -> refreshAfterRemoteChange()
+                    );
+
+            retry.setRepeats(false);
+            retry.start();
+
+            return;
+        }
+
+        refreshConfigDirectory();
+    }
 
     private static String getInstalledVersion() {
         // Get the version embedded by jpackage.
@@ -506,6 +545,19 @@ public final class Main extends JFrame {
     }
 
     private void displayConfigState(ConfigState state) {
+
+        if (managedMode) {
+
+            configDirectoryField.setText(
+                    "Managed by administrator"
+            );
+
+            configDirectoryField.setToolTipText(null);
+
+            configStatusLabel.setToolTipText(null);
+
+            changeConfigButton.setVisible(false);
+        }
 
         configDirectoryField.setText(
                 state.directory.isBlank()
@@ -1195,12 +1247,20 @@ public final class Main extends JFrame {
     }
 
     public static void main(String[] args) {
+
         SwingUtilities.invokeLater(() -> {
+
             try {
-                UIManager.setLookAndFeel(UIManager.getSystemLookAndFeelClassName());
+
+                UIManager.setLookAndFeel(
+                        UIManager.getSystemLookAndFeelClassName()
+                );
+
             } catch (Exception ignored) {
             }
-            new Main().setVisible(true);
+
+            new LauncherAccess().setVisible(true);
         });
     }
+
 }
