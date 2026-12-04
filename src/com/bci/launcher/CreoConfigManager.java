@@ -1,4 +1,3 @@
-
 package com.bci.launcher;
 
 import java.io.IOException;
@@ -12,11 +11,11 @@ import java.util.concurrent.TimeUnit;
 
 public final class CreoConfigManager {
 
-    public static final String ENV_VARIABLE =
-            "BCIPL_CREO_CONFIG_DIR";
+    public static final String ENV_VARIABLE
+            = "BCIPL_CREO_CONFIG_DIR";
 
-    private static final String VALUE_VARIABLE =
-            "BCIPL_SELECTED_CONFIG_DIR";
+    private static final String VALUE_VARIABLE
+            = "BCIPL_SELECTED_CONFIG_DIR";
 
     private static final String OUTPUT_PREFIX = "BCIPL:";
 
@@ -26,8 +25,8 @@ public final class CreoConfigManager {
     // Read the latest persistent Windows User environment variable.
     public static String readUserDirectory() throws IOException {
 
-        String script =
-                "$ErrorActionPreference = 'Stop'; "
+        String script
+                = "$ErrorActionPreference = 'Stop'; "
                 + "try { "
                 + "$value = [Environment]::GetEnvironmentVariable('"
                 + ENV_VARIABLE + "', 'User'); "
@@ -75,11 +74,11 @@ public final class CreoConfigManager {
     public static Path saveConfigDirectory(Path directory)
             throws IOException {
 
-        Path validatedDirectory =
-                validateDirectory(directory.toString());
+        Path validatedDirectory
+                = validateDirectory(directory.toString());
 
-        String script =
-                "$ErrorActionPreference = 'Stop'; "
+        String script
+                = "$ErrorActionPreference = 'Stop'; "
                 + "try { "
                 + "[Environment]::SetEnvironmentVariable('"
                 + ENV_VARIABLE + "', "
@@ -137,6 +136,12 @@ public final class CreoConfigManager {
                 );
             }
 
+            if (NetworkShareManager.isNetworkPath(
+                    folder.toString())) {
+
+                NetworkCredentialManager.restoreIfSaved(folder);
+            }
+
             if (!Files.isDirectory(folder)) {
 
                 throw new IOException(
@@ -157,8 +162,8 @@ public final class CreoConfigManager {
             }
 
             // Confirm actual read access without modifying the file.
-            try (InputStream input =
-                    Files.newInputStream(configFile)) {
+            try (InputStream input
+                    = Files.newInputStream(configFile)) {
                 // Successfully opened for reading.
             }
 
@@ -197,8 +202,8 @@ public final class CreoConfigManager {
                 "powershell.exe"
         );
 
-        String encodedCommand =
-                Base64.getEncoder().encodeToString(
+        String encodedCommand
+                = Base64.getEncoder().encodeToString(
                         script.getBytes(
                                 StandardCharsets.UTF_16LE
                         )

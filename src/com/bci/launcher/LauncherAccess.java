@@ -18,6 +18,13 @@ import java.awt.image.BaseMultiResolutionImage;
 
 import java.net.URL;
 import java.nio.file.Path;
+import java.nio.file.Files;
+import java.nio.charset.StandardCharsets;
+import java.time.*;
+import java.time.format.DateTimeFormatter;
+import java.time.format.ResolverStyle;
+import java.util.Locale;
+import java.util.Objects;
 import java.util.Arrays;
 import java.util.List;
 
@@ -112,8 +119,31 @@ public final class LauncherAccess extends JFrame {
                     e -> refreshMachineList()
             );
 
-    private final JButton pairingButton
-            = createButton("Pair New Machine", false);
+    private final JButton pairingButton = createButton("Pair Machines", false);
+    private final JButton cancelPairingButton = createButton("Cancel Invitations", false);
+    private final JTextField machineSearch = new JTextField(15);
+    private final JComboBox<String> statusFilter = new JComboBox<>(new String[]{
+        "All", "Not configured", "Pending", "Configured", "Failed", "Unconfirmed"});
+    private final JComboBox<String> connectionFilter = new JComboBox<>(new String[]{"All", "Online", "Offline"});
+    private final JTextField dateFrom = new JTextField(10);
+    private final JTextField dateTo = new JTextField(10);
+    private final JLabel filterStatus = new JLabel(" ");
+    private final JLabel summaryStatus = new JLabel(" ");
+    private final JLabel lastAppliedStatus = new JLabel("No recorded Admin deployment");
+    private final JTabbedPane adminTabs = new JTabbedPane();
+    private final DefaultTableModel historyModel = new DefaultTableModel(
+            new Object[]{"Date / Time", "Event", "Machine", "IP Address", "Windows User", "Status", "Directory", "Details"}, 0) {
+        @Override public boolean isCellEditable(int row, int column) { return false; }
+    };
+    private final JTable historyTable = new AdminTable(historyModel);
+    private List<AdminDataStore.Event> historyRows = List.of();
+    private List<AdminDataStore.Event> lastHistory = List.of();
+    private List<LanConfigurationService.Machine> allMachines = List.of();
+    private boolean rebuildingTable;
+    private Rectangle homeBounds;
+    private boolean adminScreen;
+    private static final DateTimeFormatter DATE = DateTimeFormatter.ofPattern("dd-MM-uuuu").withResolverStyle(ResolverStyle.STRICT);
+    private static final DateTimeFormatter DATE_TIME = DateTimeFormatter.ofPattern("dd-MM-uuuu HH:mm:ss");
 
     private boolean lanStartInProgress = false;
     private boolean lanRequested = false;
@@ -125,7 +155,12 @@ public final class LauncherAccess extends JFrame {
                         "Machine Name",
                         "IP Address",
                         "Windows User",
-                        "Status"
+                        "Configuration Status",
+                        "Connection",
+                        "Config. Date / Time",
+                        "Last Connected",
+                        "Configuration Directory",
+                        "Details"
                     }, 0) {
 
         @Override
@@ -137,12 +172,12 @@ public final class LauncherAccess extends JFrame {
 
         @Override
         public boolean isCellEditable(int row, int column) {
-            return column == 0;
+            return column == 0 && row >= 0 && row < lanRows.size() && !deploymentBusy;
         }
     };
 
     private final JTable machineTable
-            = new JTable(machineModel);
+            = new AdminTable(machineModel);
 
     private void startLanAdmin() {
 
@@ -192,7 +227,9 @@ public final class LauncherAccess extends JFrame {
                     lanAdmin = service;
 
                     pairingButton.setEnabled(true);
+                    cancelPairingButton.setEnabled(true);
                     refreshButton.setEnabled(true);
+                    restoreAdminDirectory(service);
 
                     refreshButton.setToolTipText(
                             "Refresh connected BCIPL clients"
@@ -260,11 +297,27 @@ public final class LauncherAccess extends JFrame {
             return;
         }
 
+        JComboBox<String> mode = new JComboBox<>(new String[]{"Bulk pairing", "Single machine"});
+        JSpinner count = new JSpinner(new SpinnerNumberModel(150, 1, 1000, 1));
+        JSpinner validity = new JSpinner(new SpinnerNumberModel(60, 1, 1440, 1));
+        mode.addActionListener(e -> {
+            boolean bulk = mode.getSelectedIndex() == 0;
+            count.setEnabled(bulk);
+            count.setValue(bulk ? 150 : 1);
+            validity.setValue(bulk ? 60 : 10);
+        });
+        JPanel options = new JPanel(new GridLayout(0, 1, 0, 6));
+        options.add(new JLabel("Pairing mode")); options.add(mode);
+        options.add(new JLabel("Maximum registrations")); options.add(count);
+        options.add(new JLabel("Validity (minutes)")); options.add(validity);
+        options.add(new JLabel("Share privately with authorized employees only."));
+        if (JOptionPane.showConfirmDialog(this, options, "Pair Machines",
+                JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE) != JOptionPane.OK_OPTION) return;
         try {
-
-            String code = lanAdmin.createPairingCode(
-                    validatedDirectory
-            );
+            count.commitEdit(); validity.commitEdit();
+            int limit = mode.getSelectedIndex() == 0 ? (Integer) count.getValue() : 1;
+            int minutes = (Integer) validity.getValue();
+            String code = lanAdmin.createPairingCode(validatedDirectory, limit, minutes);
 
             JTextArea codeField = new JTextArea(code);
 
@@ -288,8 +341,7 @@ public final class LauncherAccess extends JFrame {
 
             panel.add(
                     new JLabel(
-                            "Share this code privately with "
-                            + "the selected employee."
+                            "Share this code privately with authorized employees."
                     ),
                     BorderLayout.NORTH
             );
@@ -301,7 +353,7 @@ public final class LauncherAccess extends JFrame {
 
             panel.add(
                     new JLabel(
-                            "One-time code - valid for 10 minutes"
+                            "Up to " + limit + " registration(s) - valid for " + minutes + " minutes"
                     ),
                     BorderLayout.SOUTH
             );
@@ -344,7 +396,7 @@ public final class LauncherAccess extends JFrame {
 
         String code = JOptionPane.showInputDialog(
                 this,
-                "Enter the one-time pairing code "
+                "Enter the pairing code "
                 + "provided by your administrator.",
                 "Connect to BCIPL Administrator",
                 JOptionPane.PLAIN_MESSAGE
@@ -379,7 +431,7 @@ public final class LauncherAccess extends JFrame {
         lanRequested = false;
 
         pairingButton.setEnabled(false);
-
+        cancelPairingButton.setEnabled(false);
         machineRefreshTimer.stop();
 
         if (lanAdmin != null) {
@@ -389,77 +441,226 @@ public final class LauncherAccess extends JFrame {
         }
 
         lanRows = new ArrayList<>();
-
+        allMachines = List.of();
+        historyRows = List.of();
+        lastHistory = List.of();
         machineModel.setRowCount(0);
+        historyModel.setRowCount(0);
+        directoryField.setText("");
+        lastAppliedStatus.setText("No recorded Admin deployment");
+        summaryStatus.setText(" ");
 
         refreshButton.setEnabled(false);
         deployButton.setEnabled(false);
 
         selectAll.setEnabled(false);
         selectAll.setSelected(false);
+        validatedDirectory = null;
+    }
+
+    private static boolean eligible(LanConfigurationService.Machine machine) {
+        return machine.online() && !"Pending".equals(machine.status());
+    }
+
+    private static String formatTime(long millis) {
+        return millis <= 0 ? "" : DATE_TIME.format(Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault()));
+    }
+
+    private boolean matchesDate(long millis, LocalDate from, LocalDate to) {
+        if (from == null && to == null) return true;
+        if (millis <= 0) return false;
+        LocalDate d = Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault()).toLocalDate();
+        return (from == null || !d.isBefore(from)) && (to == null || !d.isAfter(to));
+    }
+
+    private LocalDate parseDate(String value) {
+        return value.isBlank() ? null : LocalDate.parse(value.trim(), DATE);
+    }
+
+    private boolean matchesSearch(String... values) {
+        String q = machineSearch.getText().trim().toLowerCase(Locale.ROOT);
+        return String.join(" ", values).toLowerCase(Locale.ROOT).contains(q);
+    }
+
+    private void restoreAdminDirectory(LanConfigurationService.Admin service) {
+        String recorded = service.lastDirectory();
+        lastAppliedStatus.setText(service.lastApplied() > 0
+                ? "Last Admin configuration: " + formatTime(service.lastApplied())
+                : "No deployment recorded in this version");
+        if (!recorded.isBlank()) {
+            if (directoryField.getText().isBlank()) {
+                directoryField.setText(recorded);
+                validateDirectory();
+            }
+            return;
+        }
+        new SwingWorker<String, Void>() {
+            @Override protected String doInBackground() throws Exception {
+                return CreoConfigManager.readUserDirectory();
+            }
+            @Override protected void done() {
+                if (lanAdmin != service || !directoryField.getText().isBlank()) return;
+                try {
+                    String path = get();
+                    if (path != null && !path.isBlank()) {
+                        directoryField.setText(path);
+                        validateDirectory();
+                    }
+                } catch (Exception ex) {
+                    configStatus.setText("Could not restore previous directory; browse or enter it.");
+                }
+            }
+        }.execute();
     }
 
     private void refreshMachineList() {
+        if (lanAdmin == null || machineTable.isEditing()) return;
+        allMachines = lanAdmin.snapshot();
+        List<AdminDataStore.Event> history = lanAdmin.history();
+        if (!history.equals(lastHistory)) lastHistory = history;
+        long online = allMachines.stream().filter(LanConfigurationService.Machine::online).count();
+        long configured = allMachines.stream().filter(m -> m.status().equals("Configured")).count();
+        long pending = allMachines.stream().filter(m -> m.status().equals("Pending")).count();
+        long failed = allMachines.stream().filter(m -> m.status().equals("Failed")).count();
+        long unconfirmed = allMachines.stream().filter(m -> m.status().equals("Unconfirmed")).count();
+        summaryStatus.setText("Registered: " + allMachines.size() + "    |    Online: " + online
+                + "    |    Offline: " + (allMachines.size() - online) + "    |    Configured: "
+                + configured + "    |    Pending: " + pending + "    |    Failed: " + failed
+                + "    |    Unconfirmed: " + unconfirmed);
+        String error = lanAdmin.auditError();
+        machineStatus.setForeground(error.isEmpty() ? MUTED : RED);
+        machineStatus.setText(error.isEmpty() ? online + " online | " + allMachines.size() + " registered client(s)" : error);
+        applyFilters();
+    }
 
-        if (lanAdmin == null
-                || machineTable.isEditing()) {
+    private void applyFilters() {
+        if (rebuildingTable) return;
+        if (machineTable.isEditing() && !machineTable.getCellEditor().stopCellEditing()) return;
+        LocalDate from, to;
+        try {
+            from = parseDate(dateFrom.getText());
+            to = parseDate(dateTo.getText());
+            if (from != null && to != null && from.isAfter(to)) throw new IllegalArgumentException();
+        } catch (RuntimeException ex) {
+            filterStatus.setForeground(ORANGE);
+            filterStatus.setText("Use DD-MM-YYYY; From must not be later than To.");
+            rebuildingTable = true;
+            try { lanRows = List.of(); machineModel.setRowCount(0); historyRows = List.of(); historyModel.setRowCount(0); }
+            finally { rebuildingTable = false; }
+            updateSelectionStatus();
             return;
         }
-
-        List<LanConfigurationService.Machine> machines
-                = lanAdmin.snapshot();
-
-        if (machines.equals(lanRows)) {
-            return;
-        }
-
-        // Preserve selections while refreshing.
+        String status = String.valueOf(statusFilter.getSelectedItem());
+        String connection = String.valueOf(connectionFilter.getSelectedItem());
+        List<LanConfigurationService.Machine> filtered = allMachines.stream()
+                .filter(m -> (status.equals("All") || status.equals(m.status()))
+                    && (connection.equals("All") || connection.equals(m.online() ? "Online" : "Offline"))
+                    && matchesDate(m.configurationTime(), from, to)
+                    && matchesSearch(m.name(), m.ip(), m.user()))
+                .toList();
         Set<String> selectedIds = new HashSet<>();
-
-        for (int row = 0;
-                row < machineModel.getRowCount();
-                row++) {
-
-            if (Boolean.TRUE.equals(
-                    machineModel.getValueAt(row, 0))
-                    && row < lanRows.size()) {
-
-                selectedIds.add(
-                        lanRows.get(row).id()
-                );
+        for (int row = 0; row < Math.min(machineModel.getRowCount(), lanRows.size()); row++) {
+            if (Boolean.TRUE.equals(machineModel.getValueAt(row, 0))) selectedIds.add(lanRows.get(row).id());
+        }
+        boolean sameOrder = filtered.size() == lanRows.size();
+        if (sameOrder) {
+            for (int i = 0; i < filtered.size(); i++) {
+                if (!filtered.get(i).id().equals(lanRows.get(i).id())) { sameOrder = false; break; }
             }
         }
-
-        lanRows = machines;
-
-        machineModel.setRowCount(0);
-
-        int online = 0;
-
-        for (LanConfigurationService.Machine machine
-                : machines) {
-
-            if (machine.online()) {
-                online++;
+        rebuildingTable = true;
+        try {
+            lanRows = filtered;
+            if (!sameOrder || machineModel.getRowCount() != filtered.size()) machineModel.setRowCount(0);
+            for (int i = 0; i < filtered.size(); i++) {
+                LanConfigurationService.Machine m = filtered.get(i);
+                Object[] row = {selectedIds.contains(m.id()), m.name(), m.ip(), m.user(),
+                    m.status(), m.online() ? "Online" : "Offline", formatTime(m.configurationTime()),
+                    formatTime(m.lastSeen()), m.directory(), m.detail()};
+                if (i >= machineModel.getRowCount()) machineModel.addRow(row);
+                else for (int col = 0; col < row.length; col++) {
+                    if (!Objects.equals(machineModel.getValueAt(i, col), row[col]))
+                        machineModel.setValueAt(row[col], i, col);
+                }
             }
-
-            machineModel.addRow(new Object[]{
-                selectedIds.contains(machine.id()),
-                machine.name(),
-                machine.ip(),
-                machine.user(),
-                machine.status()
-            });
-        }
-
-        machineStatus.setForeground(MUTED);
-
-        machineStatus.setText(
-                online + " online | "
-                + machines.size() + " discovered client(s)"
-        );
-
+            List<AdminDataStore.Event> h = new ArrayList<>();
+            for (int i = lastHistory.size() - 1; i >= 0; i--) {
+                AdminDataStore.Event e = lastHistory.get(i);
+                if ((status.equals("All") || status.equals(e.status())) && matchesDate(e.time(), from, to)
+                        && matchesSearch(e.name(), e.ip(), e.user())) h.add(e);
+            }
+            if (!h.equals(historyRows)) {
+                historyRows = List.copyOf(h);
+                historyModel.setRowCount(0);
+                for (AdminDataStore.Event e : h) historyModel.addRow(new Object[]{
+                    formatTime(e.time()), e.type(), e.name(), e.ip(), e.user(), e.status(), e.directory(), e.detail()});
+            }
+        } finally { rebuildingTable = false; }
+        filterStatus.setForeground(MUTED);
+        filterStatus.setText(adminTabs.getSelectedIndex() == 1
+                ? historyRows.size() + " history events | Connection filter applies to Machines only"
+                : "Showing " + filtered.size() + " of " + allMachines.size() + " machines");
         updateSelectionStatus();
+    }
+
+    private void cancelInvitations() {
+        if (lanAdmin == null) return;
+        if (JOptionPane.showConfirmDialog(this, "Cancel all outstanding pairing codes? Existing registrations are retained.",
+                "Cancel Invitations", JOptionPane.YES_NO_OPTION) != JOptionPane.YES_OPTION) return;
+        try { lanAdmin.cancelInvitations(); refreshMachineList(); }
+        catch (Exception ex) { JOptionPane.showMessageDialog(this, rootMessage(ex), "Pairing", JOptionPane.ERROR_MESSAGE); }
+    }
+
+    private void openLogs() {
+        try {
+            Files.createDirectories(AdminDataStore.folder());
+            Desktop.getDesktop().open(AdminDataStore.folder().toFile());
+        } catch (Exception ex) { JOptionPane.showMessageDialog(this, rootMessage(ex), "Open Logs", JOptionPane.ERROR_MESSAGE); }
+    }
+
+    private static String csv(String value) {
+        // Prevent spreadsheet formula execution in untrusted machine/user names.
+        if (!value.isEmpty() && "=+-@\t\r".indexOf(value.charAt(0)) >= 0) value = "'" + value;
+        return "\"" + value.replace("\"", "\"\"") + "\"";
+    }
+
+    private void exportHistory() {
+        JFileChooser chooser = new JFileChooser();
+        chooser.setSelectedFile(new java.io.File("BCIPL-deployment-history.csv"));
+        if (chooser.showSaveDialog(this) != JFileChooser.APPROVE_OPTION) return;
+        Path path = chooser.getSelectedFile().toPath();
+        if (Files.exists(path) && JOptionPane.showConfirmDialog(this, "Replace existing export?",
+                "Export History", JOptionPane.YES_NO_OPTION) != JOptionPane.YES_OPTION) return;
+        List<AdminDataStore.Event> rows = List.copyOf(historyRows);
+        new SwingWorker<Void, Void>() {
+            @Override protected Void doInBackground() throws Exception {
+                try (java.io.BufferedWriter out = Files.newBufferedWriter(path, StandardCharsets.UTF_8)) {
+                    out.write("\uFEFFDate / Time,Event,Machine,IP Address,Windows User,Job ID,Status,Directory,Details\r\n");
+                    for (AdminDataStore.Event e : rows) {
+                        out.write(String.join(",", csv(formatTime(e.time())), csv(e.type()), csv(e.name()),
+                                csv(e.ip()), csv(e.user()), csv(e.job()), csv(e.status()), csv(e.directory()), csv(e.detail())));
+                        out.write("\r\n");
+                    }
+                }
+                return null;
+            }
+            @Override protected void done() {
+                try { get(); JOptionPane.showMessageDialog(LauncherAccess.this, "Exported " + rows.size() + " history records."); }
+                catch (Exception ex) { JOptionPane.showMessageDialog(LauncherAccess.this, rootMessage(ex), "Export failed", JOptionPane.ERROR_MESSAGE); }
+            }
+        }.execute();
+    }
+
+    private void showRecordDetails(JTable table) {
+        int row = table.getSelectedRow();
+        if (row < 0) return;
+        StringBuilder text = new StringBuilder();
+        for (int col = table == machineTable ? 1 : 0; col < table.getColumnCount(); col++) {
+            text.append(table.getColumnName(col)).append(": ").append(table.getValueAt(row, col)).append("\n");
+        }
+        JTextArea area = new JTextArea(text.toString(), 12, 65);
+        area.setEditable(false); area.setLineWrap(true); area.setWrapStyleWord(true);
+        JOptionPane.showMessageDialog(this, new JScrollPane(area), "Record Details", JOptionPane.INFORMATION_MESSAGE);
     }
 
     private void deploySelectedConfiguration() {
@@ -481,16 +682,12 @@ public final class LauncherAccess extends JFrame {
 
         Path directory = validatedDirectory;
 
-// Deployment requires a shared network path.
         if (!NetworkShareManager.isNetworkPath(
                 directory.toString())) {
 
             JOptionPane.showMessageDialog(
                     this,
-                    "Click Create Share to prepare "
-                    + "the network directory first.",
-                    "Network Directory Required",
-                    JOptionPane.WARNING_MESSAGE
+                    "Select or create a shared directory."
             );
 
             return;
@@ -506,16 +703,15 @@ public final class LauncherAccess extends JFrame {
 
         List<LanConfigurationService.Machine> targets
                 = new ArrayList<>();
+        int skipped = 0;
 
         for (int row = 0;
                 row < machineModel.getRowCount();
                 row++) {
 
-            if (row < lanRows.size()
-                    && Boolean.TRUE.equals(
-                            machineModel.getValueAt(row, 0))) {
-
-                targets.add(lanRows.get(row));
+            if (row < lanRows.size() && Boolean.TRUE.equals(machineModel.getValueAt(row, 0))) {
+                if (eligible(lanRows.get(row))) targets.add(lanRows.get(row));
+                else skipped++;
             }
         }
 
@@ -523,23 +719,129 @@ public final class LauncherAccess extends JFrame {
             return;
         }
 
-        LanConfigurationService.Admin service = lanAdmin;
+        LanConfigurationService.Admin service
+                = lanAdmin;
 
-        int confirmation = JOptionPane.showConfirmDialog(
-                this,
-                "Apply the same configuration directory to:\n\n"
-                + "Admin machine\n"
-                + targets.size() + " selected client(s)\n\n"
-                + directory,
-                "Confirm Configuration Deployment",
-                JOptionPane.YES_NO_OPTION
+        // ==========================================
+        // NETWORK AUTHENTICATION DIALOG
+        // ==========================================
+        JCheckBox useCredentials = new JCheckBox(
+                "Use Windows network credentials",
+                true
         );
 
-        if (confirmation != JOptionPane.YES_OPTION
+        JTextField networkUserField
+                = new JTextField(28);
+
+        JPasswordField networkPasswordField
+                = new JPasswordField(28);
+
+        styleField(networkUserField);
+        styleField(networkPasswordField);
+
+        useCredentials.addActionListener(e -> {
+
+            boolean enabled
+                    = useCredentials.isSelected();
+
+            networkUserField.setEnabled(enabled);
+            networkPasswordField.setEnabled(enabled);
+
+            if (!enabled) {
+
+                networkPasswordField.setText("");
+            }
+        });
+
+        JPanel panel = new JPanel(
+                new GridLayout(0, 1, 0, 8)
+        );
+
+        panel.add(new JLabel(
+                "Selected directory:"
+        ));
+
+        JTextField pathField
+                = new JTextField(directory.toString());
+
+        pathField.setEditable(false);
+
+        panel.add(pathField);
+
+        panel.add(new JLabel(
+                targets.size() + " selected machine(s) ready to configure"
+        ));
+        if (skipped > 0) {
+            panel.add(new JLabel(skipped + " selected offline/pending machine(s) will be skipped."));
+        }
+
+        panel.add(useCredentials);
+
+        panel.add(new JLabel(
+                "Windows network username"
+        ));
+
+        panel.add(networkUserField);
+
+        panel.add(new JLabel(
+                "Windows network password"
+        ));
+
+        panel.add(networkPasswordField);
+
+        panel.add(new JLabel(
+                "Use an authorized read-only account."
+        ));
+
+        int confirmation
+                = JOptionPane.showConfirmDialog(
+                        this,
+                        panel,
+                        "Configuration Deployment",
+                        JOptionPane.OK_CANCEL_OPTION,
+                        JOptionPane.PLAIN_MESSAGE
+                );
+
+        if (confirmation != JOptionPane.OK_OPTION
                 || service != lanAdmin) {
+
+            networkPasswordField.setText("");
+
             return;
         }
 
+        final String networkUsername
+                = useCredentials.isSelected()
+                ? networkUserField.getText().trim()
+                : "";
+
+        final char[] networkPassword
+                = useCredentials.isSelected()
+                ? networkPasswordField.getPassword()
+                : new char[0];
+
+        networkPasswordField.setText("");
+
+        if (useCredentials.isSelected()
+                && (networkUsername.isBlank()
+                || networkPassword.length == 0
+                || networkUsername.length() > 256
+                || networkPassword.length > 512)) {
+
+            Arrays.fill(networkPassword, '\0');
+
+            JOptionPane.showMessageDialog(
+                    this,
+                    "Valid network username and "
+                    + "password are required."
+            );
+
+            return;
+        }
+
+        // ==========================================
+        // DEPLOYMENT
+        // ==========================================
         deploymentBusy = true;
 
         deployButton.setEnabled(false);
@@ -551,125 +853,64 @@ public final class LauncherAccess extends JFrame {
         configStatus.setForeground(MUTED);
 
         configStatus.setText(
-                "Updating Admin environment variable..."
+                "Preparing configuration deployment..."
         );
 
-// Save configuration in Admin's current
-// Windows user environment first.
-        SwingWorker<Path, Void> worker
-                = new SwingWorker<>() {
-
-            @Override
-            protected Path doInBackground()
-                    throws Exception {
-
-                return CreoConfigManager.saveConfigDirectory(
-                        directory
-                );
-            }
-
-            @Override
-            protected void done() {
-
+        record DeploymentSummary(int queued, String failures, String auditWarning) {}
+        SwingWorker<DeploymentSummary, Void> worker = new SwingWorker<>() {
+            @Override protected DeploymentSummary doInBackground() throws Exception {
                 try {
-
-                    Path savedDirectory = get();
-
-                    if (service != lanAdmin) {
-                        return;
+                    Path saved;
+                    try { saved = CreoConfigManager.saveConfigDirectory(directory); }
+                    catch (Exception ex) {
+                        try { service.recordAdminFailure(directory); }
+                        catch (Exception audit) { ex.addSuppressed(audit); }
+                        throw ex;
                     }
-
+                    String warning = "";
+                    try { service.recordAdminConfiguration(saved); }
+                    catch (Exception ex) { warning = "Admin variable updated, but audit record failed: " + rootMessage(ex); }
                     int queued = 0;
-
-                    StringBuilder failures
-                            = new StringBuilder();
-
-// Send the same directory to selected clients.
-                    for (LanConfigurationService.Machine target
-                            : targets) {
-
+                    StringBuilder failures = new StringBuilder();
+                    for (LanConfigurationService.Machine target : targets) {
                         try {
-
-                            boolean accepted
-                                    = service.queueConfiguration(
-                                            target.id(),
-                                            savedDirectory
-                                    );
-
-                            if (accepted) {
-
-                                queued++;
-
-                            } else {
-
-                                failures.append(target.name())
-                                        .append(
-                                                ": Offline or already pending"
-                                        )
-                                        .append("\n");
-                            }
-
+                            if (service.queueConfiguration(target.id(), saved, networkUsername, networkPassword)) queued++;
+                            else failures.append(target.name()).append(": Offline or pending\n");
                         } catch (Exception ex) {
-
-                            failures.append(target.name())
-                                    .append(": ")
-                                    .append(rootMessage(ex))
-                                    .append("\n");
+                            failures.append(target.name()).append(": ").append(rootMessage(ex)).append("\n");
                         }
                     }
-
-                    configStatus.setForeground(GREEN);
-
-                    configStatus.setText(
-                            "\u25CF Admin environment synchronized"
-                    );
-
+                    return new DeploymentSummary(queued, failures.toString(), warning);
+                } finally { Arrays.fill(networkPassword, '\0'); }
+            }
+            @Override protected void done() {
+                try {
+                    DeploymentSummary result = get();
+                    if (service != lanAdmin) return;
+                    configStatus.setForeground(result.auditWarning().isEmpty() ? GREEN : ORANGE);
+                    configStatus.setText(result.auditWarning().isEmpty() ? "Admin environment synchronized" : result.auditWarning());
+                    lastAppliedStatus.setText("Last recorded Admin configuration: " + formatTime(service.lastApplied()));
                     refreshMachineList();
-
-                    JOptionPane.showMessageDialog(
-                            LauncherAccess.this,
-                            "Admin environment: Updated\n\n"
-                            + "Configuration directory:\n"
-                            + savedDirectory
-                            + "\n\nClient deployments queued: "
-                            + queued
-                            + "\n"
-                            + failures
-                            + "\nCheck the Status column "
-                            + "for confirmed client results.",
-                            "Configuration Deployment",
-                            JOptionPane.INFORMATION_MESSAGE
-                    );
-
+                    JOptionPane.showMessageDialog(LauncherAccess.this,
+                            "Admin environment updated.\nClient deployments queued: " + result.queued()
+                            + "\n" + result.failures() + "\n" + result.auditWarning()
+                            + "\nCheck client status for confirmed results.",
+                            "Configuration Deployment", JOptionPane.INFORMATION_MESSAGE);
                 } catch (Exception ex) {
-
                     configStatus.setForeground(RED);
-
-                    configStatus.setText(
-                            "Admin environment update failed"
-                    );
-
-                    JOptionPane.showMessageDialog(
-                            LauncherAccess.this,
-                            rootMessage(ex),
-                            "Configuration Deployment Failed",
-                            JOptionPane.ERROR_MESSAGE
-                    );
-
+                    configStatus.setText("Configuration deployment failed");
+                    JOptionPane.showMessageDialog(LauncherAccess.this, rootMessage(ex),
+                            "Deployment Failed", JOptionPane.ERROR_MESSAGE);
                 } finally {
-
                     deploymentBusy = false;
-
                     createShareButton.setEnabled(true);
                     directoryField.setEnabled(true);
                     browseButton.setEnabled(true);
                     validateButton.setEnabled(true);
-
                     updateSelectionStatus();
                 }
             }
         };
-
         worker.execute();
     }
 
@@ -837,7 +1078,7 @@ public final class LauncherAccess extends JFrame {
             @Override
             public void mouseDragged(MouseEvent e) {
 
-                if (offset != null) {
+                if (offset != null && !adminScreen) {
 
                     LauncherAccess.this.setLocation(
                             e.getXOnScreen() - offset.x,
@@ -1603,7 +1844,11 @@ public final class LauncherAccess extends JFrame {
         );
 
         logout.addActionListener(
-                e -> showScreen(HOME)
+                e -> {
+                    if (shareBusy || deploymentBusy || !validateButton.isEnabled()) {
+                        JOptionPane.showMessageDialog(this, "Finish the current operation before logging out.");
+                    } else showScreen(HOME);
+                }
         );
 
         JPanel logoutPanel = new JPanel(
@@ -1700,10 +1945,13 @@ public final class LauncherAccess extends JFrame {
                 BorderLayout.CENTER
         );
 
-        configCard.add(
-                configStatus,
-                BorderLayout.SOUTH
-        );
+        JPanel configFooter = new JPanel(new BorderLayout(8, 0));
+        configFooter.setOpaque(false);
+        lastAppliedStatus.setForeground(MUTED);
+        lastAppliedStatus.setFont(new Font("SansSerif", Font.PLAIN, 11));
+        configFooter.add(configStatus, BorderLayout.CENTER);
+        configFooter.add(lastAppliedStatus, BorderLayout.EAST);
+        configCard.add(configFooter, BorderLayout.SOUTH);
 
         browseButton.addActionListener(
                 e -> browseDirectory()
@@ -1746,7 +1994,8 @@ public final class LauncherAccess extends JFrame {
         top.add(heading, BorderLayout.NORTH);
         top.add(configCard, BorderLayout.CENTER);
 
-        screen.add(top, BorderLayout.NORTH);
+        AdminScrollPanel body = new AdminScrollPanel();
+        body.add(top, BorderLayout.NORTH);
 
         // Connected machine section.
         JPanel machines = new JPanel(
@@ -1762,7 +2011,7 @@ public final class LauncherAccess extends JFrame {
         machineHeader.setOpaque(false);
 
         machineHeader.add(createLabel(
-                "Connected BCIPL Machines",
+                "Registered BCIPL Machines",
                 17,
                 true,
                 TEXT
@@ -1796,7 +2045,10 @@ public final class LauncherAccess extends JFrame {
                 e -> generatePairingCode()
         );
 
+        cancelPairingButton.setEnabled(false);
+        cancelPairingButton.addActionListener(e -> cancelInvitations());
         networkButtons.add(pairingButton);
+        networkButtons.add(cancelPairingButton);
         networkButtons.add(refreshButton);
 
         machineHeader.add(
@@ -1810,6 +2062,7 @@ public final class LauncherAccess extends JFrame {
 
         machineControls.setOpaque(false);
 
+        styleCheckBox(selectAll);
         selectAll.setOpaque(false);
         selectAll.setForeground(TEXT);
         selectAll.setFocusPainted(false);
@@ -1827,17 +2080,12 @@ public final class LauncherAccess extends JFrame {
 
             boolean checked = selectAll.isSelected();
 
-            for (int row = 0;
-                    row < machineModel.getRowCount();
-                    row++) {
-
-                machineModel.setValueAt(
-                        checked,
-                        row,
-                        0
-                );
-            }
-
+            rebuildingTable = true;
+            try {
+                for (int row = 0; row < machineModel.getRowCount(); row++) {
+                    machineModel.setValueAt(checked && row < lanRows.size(), row, 0);
+                }
+            } finally { rebuildingTable = false; }
             updateSelectionStatus();
         });
 
@@ -1868,10 +2116,14 @@ public final class LauncherAccess extends JFrame {
                 BorderLayout.NORTH
         );
 
-        machineTop.add(
-                machineControls,
-                BorderLayout.SOUTH
-        );
+        JPanel controls = new JPanel(new BorderLayout(0, 5));
+        controls.setOpaque(false);
+        controls.add(createFilterPanel(), BorderLayout.NORTH);
+        controls.add(machineControls, BorderLayout.SOUTH);
+        machineTop.add(controls, BorderLayout.CENTER);
+        summaryStatus.setForeground(GREEN);
+        summaryStatus.setFont(new Font("SansSerif", Font.PLAIN, 12));
+        machineTop.add(summaryStatus, BorderLayout.SOUTH);
 
         machines.add(
                 machineTop,
@@ -1881,48 +2133,18 @@ public final class LauncherAccess extends JFrame {
         // Machine table.
         configureMachineTable();
 
-        JScrollPane scroll
-                = new JScrollPane(machineTable);
+        JScrollPane scroll = new TableScrollPane(machineTable);
 
-        scroll.setBorder(
-                new LineBorder(BORDER, 1)
-        );
+        configureTableScroll(scroll, machineTable);
 
-        scroll.setBackground(PANEL);
-
-        scroll.getViewport().setBackground(PANEL);
-
-        // Explicitly initialize the table column header.
-        scroll.setColumnHeaderView(
-                machineTable.getTableHeader()
-        );
-
-        // Apply the dark theme safely.
-        if (scroll.getColumnHeader() != null) {
-            scroll.getColumnHeader().setBackground(PANEL_ALT);
-            scroll.getColumnHeader().setOpaque(true);
-        }
-
-        JPanel corner = new JPanel();
-
-        corner.setBackground(PANEL_ALT);
-
-        scroll.setCorner(
-                JScrollPane.UPPER_RIGHT_CORNER,
-                corner
-        );
-
-        scroll.setHorizontalScrollBarPolicy(
-                ScrollPaneConstants.HORIZONTAL_SCROLLBAR_AS_NEEDED
-        );
-
-        scroll.setVerticalScrollBarPolicy(
-                ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED
-        );
-
-        configureScrollBar(scroll);
-
-        machines.add(scroll, BorderLayout.CENTER);
+        configureHistoryTable();
+        JScrollPane historyScroll = new TableScrollPane(historyTable);
+        configureTableScroll(historyScroll, historyTable);
+        styleAdminTabs();
+        adminTabs.addTab("Machines", scroll);
+        adminTabs.addTab("Deployment / Activity History", historyScroll);
+        adminTabs.addChangeListener(e -> { applyFilters(); updateSelectionStatus(); });
+        machines.add(adminTabs, BorderLayout.CENTER);
 
         machineStatus.setForeground(MUTED);
 
@@ -1935,10 +2157,15 @@ public final class LauncherAccess extends JFrame {
                 BorderLayout.SOUTH
         );
 
-        screen.add(
-                machines,
-                BorderLayout.CENTER
-        );
+        body.add(machines, BorderLayout.CENTER);
+        JScrollPane dashboardScroll = new JScrollPane(body,
+                ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED,
+                ScrollPaneConstants.HORIZONTAL_SCROLLBAR_AS_NEEDED);
+        dashboardScroll.setBorder(null);
+        dashboardScroll.setBackground(BG);
+        dashboardScroll.getViewport().setBackground(BG);
+        configureScrollBar(dashboardScroll);
+        screen.add(dashboardScroll, BorderLayout.CENTER);
 
         // Dashboard footer.
         JPanel footer = new JPanel(
@@ -1965,10 +2192,16 @@ public final class LauncherAccess extends JFrame {
                 "Authenticated network deployment is not enabled"
         );
 
-        footer.add(
-                deployButton,
-                BorderLayout.EAST
-        );
+        JPanel actions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
+        actions.setOpaque(false);
+        JButton logs = createButton("Open Logs", false);
+        logs.addActionListener(e -> openLogs());
+        JButton export = createButton("Export History", false);
+        export.addActionListener(e -> exportHistory());
+        JButton details = createButton("View Details", false);
+        details.addActionListener(e -> showRecordDetails(adminTabs.getSelectedIndex() == 1 ? historyTable : machineTable));
+        actions.add(logs); actions.add(export); actions.add(details); actions.add(deployButton);
+        footer.add(actions, BorderLayout.EAST);
 
         screen.add(
                 footer,
@@ -1976,6 +2209,82 @@ public final class LauncherAccess extends JFrame {
         );
 
         return screen;
+    }
+
+    private JPanel createFilterPanel() {
+        JPanel outer = new JPanel(new BorderLayout(0, 4));
+        outer.setOpaque(false);
+        JPanel first = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
+        JPanel second = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
+        first.setOpaque(false); second.setOpaque(false);
+        for (JTextField field : List.of(machineSearch, dateFrom, dateTo)) {
+            styleField(field);
+            field.getDocument().addDocumentListener(new DocumentListener() {
+                @Override public void insertUpdate(DocumentEvent e) { applyFilters(); }
+                @Override public void removeUpdate(DocumentEvent e) { applyFilters(); }
+                @Override public void changedUpdate(DocumentEvent e) { applyFilters(); }
+            });
+        }
+        for (JComboBox<String> combo : List.of(statusFilter, connectionFilter)) {
+            styleFilterCombo(combo);
+            combo.addActionListener(e -> applyFilters());
+        }
+        first.add(createLabel("Search", 12, false, TEXT)); first.add(machineSearch);
+        first.add(createLabel("Status", 12, false, TEXT)); first.add(statusFilter);
+        first.add(createLabel("Connection", 12, false, TEXT)); first.add(connectionFilter);
+        second.add(createLabel("From (DD-MM-YYYY)", 11, false, MUTED)); second.add(dateFrom);
+        second.add(createLabel("To", 11, false, MUTED)); second.add(dateTo);
+        JButton clear = createButton("Clear Filters", false);
+        clear.addActionListener(e -> {
+            machineSearch.setText(""); dateFrom.setText(""); dateTo.setText("");
+            statusFilter.setSelectedIndex(0); connectionFilter.setSelectedIndex(0);
+            applyFilters();
+        });
+        second.add(clear);
+        filterStatus.setForeground(MUTED);
+        second.add(filterStatus);
+        outer.add(first, BorderLayout.NORTH); outer.add(second, BorderLayout.SOUTH);
+        return outer;
+    }
+
+    private void configureHistoryTable() {
+        historyTable.setBackground(PANEL); historyTable.setForeground(TEXT);
+        historyTable.setGridColor(BORDER); historyTable.setRowHeight(ADMIN_ROW_HEIGHT);
+        historyTable.setShowVerticalLines(false);
+        historyTable.setShowHorizontalLines(true);
+        historyTable.setIntercellSpacing(new Dimension(0, 1));
+        historyTable.setFont(new Font("SansSerif", Font.PLAIN, 13));
+        historyTable.setSelectionBackground(new Color(35, 65, 105));
+        historyTable.setSelectionForeground(TEXT);
+        historyTable.setFillsViewportHeight(true);
+        historyTable.setAutoResizeMode(JTable.AUTO_RESIZE_SUBSEQUENT_COLUMNS);
+        historyTable.getTableHeader().setDefaultRenderer(machineTable.getTableHeader().getDefaultRenderer());
+        styleTableHeader(historyTable);
+        historyTable.setDefaultRenderer(Object.class, new DefaultTableCellRenderer() {
+            @Override public Component getTableCellRendererComponent(JTable table, Object value, boolean selected,
+                    boolean focus, int row, int col) {
+                super.getTableCellRendererComponent(table, value, selected, focus, row, col);
+                setBackground(tableRowColor(row, selected)); setForeground(TEXT);
+                if (col == 5) setForeground(statusColor(String.valueOf(value)));
+                setToolTipText(value == null ? null : value.toString());
+                setBorder(new EmptyBorder(4, 8, 4, 8));
+                return this;
+            }
+        });
+        setTableWidths(historyTable, new int[]{165, 125, 175, 115, 130, 120, 235, 265});
+        historyTable.addMouseListener(new MouseAdapter() {
+            @Override public void mouseClicked(MouseEvent e) { if (e.getClickCount() == 2) showRecordDetails(historyTable); }
+        });
+    }
+
+    private static Color statusColor(String status) {
+        return switch (status) {
+            case "Configured", "Online" -> GREEN;
+            case "Pending", "Unconfirmed" -> ORANGE;
+            case "Failed" -> RED;
+            case "Offline", "Not configured" -> MUTED;
+            default -> TEXT;
+        };
     }
 
     // =====================================================
@@ -2119,6 +2428,7 @@ public final class LauncherAccess extends JFrame {
                     directoryField.setEnabled(true);
                     browseButton.setEnabled(true);
                     validateButton.setEnabled(true);
+                    updateSelectionStatus();
                 }
             }
         };
@@ -2131,7 +2441,7 @@ public final class LauncherAccess extends JFrame {
     // =====================================================
     private void configureMachineTable() {
 
-        machineTable.setRowHeight(40);
+        machineTable.setRowHeight(ADMIN_ROW_HEIGHT);
 
         machineTable.setBackground(PANEL);
         machineTable.setForeground(TEXT);
@@ -2144,7 +2454,7 @@ public final class LauncherAccess extends JFrame {
         machineTable.setSelectionForeground(TEXT);
 
         machineTable.setFont(
-                new Font("SansSerif", Font.PLAIN, 12)
+                new Font("SansSerif", Font.PLAIN, 13)
         );
 
         machineTable.setShowVerticalLines(false);
@@ -2212,7 +2522,7 @@ public final class LauncherAccess extends JFrame {
                         new Font(
                                 "SansSerif",
                                 Font.BOLD,
-                                12
+                                13
                         )
                 );
 
@@ -2233,6 +2543,7 @@ public final class LauncherAccess extends JFrame {
                         )
                 );
 
+                setToolTipText(value == null ? null : value.toString());
                 return this;
             }
         });
@@ -2267,7 +2578,7 @@ public final class LauncherAccess extends JFrame {
                         new Font(
                                 "SansSerif",
                                 Font.PLAIN,
-                                12
+                                13
                         )
                 );
 
@@ -2281,34 +2592,17 @@ public final class LauncherAccess extends JFrame {
                         new EmptyBorder(5, 10, 5, 10)
                 );
 
-                // Status column.
-                if (column == 4 && value != null) {
-
-                    String status = value.toString();
-
-                    if ("Online".equalsIgnoreCase(status)
-                            || "Configured".equalsIgnoreCase(status)) {
-
-                        setForeground(GREEN);
-
-                    } else if ("Offline".equalsIgnoreCase(status)
-                            || "Failed".equalsIgnoreCase(status)) {
-
-                        setForeground(RED);
-
-                    } else if ("Pending".equalsIgnoreCase(status)) {
-
-                        setForeground(ORANGE);
-                    }
+                if ((column == 4 || column == 5) && value != null) {
+                    setForeground(statusColor(value.toString()));
                 }
-
+                setToolTipText(value == null ? null : value.toString());
                 return this;
             }
         });
 
         // Dark checkbox renderer.
-        JCheckBox checkboxRenderer
-                = new JCheckBox();
+        JCheckBox checkboxRenderer = new JCheckBox();
+        styleCheckBox(checkboxRenderer);
 
         checkboxRenderer.setHorizontalAlignment(
                 SwingConstants.CENTER
@@ -2332,13 +2626,13 @@ public final class LauncherAccess extends JFrame {
                     );
 
                     checkboxRenderer.setForeground(TEXT);
-
+                    checkboxRenderer.setEnabled(row < lanRows.size() && !deploymentBusy);
                     return checkboxRenderer;
                 }
         );
 
-        JCheckBox checkboxEditor
-                = new JCheckBox();
+        JCheckBox checkboxEditor = new JCheckBox();
+        styleCheckBox(checkboxEditor);
 
         checkboxEditor.setOpaque(true);
         checkboxEditor.setBackground(PANEL);
@@ -2353,38 +2647,16 @@ public final class LauncherAccess extends JFrame {
                 new DefaultCellEditor(checkboxEditor)
         );
 
-        // Column widths.
-        machineTable.getColumnModel()
-                .getColumn(0)
-                .setPreferredWidth(65);
-
-        machineTable.getColumnModel()
-                .getColumn(0)
-                .setMinWidth(60);
-
-        machineTable.getColumnModel()
-                .getColumn(0)
-                .setMaxWidth(75);
-
-        machineTable.getColumnModel()
-                .getColumn(1)
-                .setPreferredWidth(210);
-
-        machineTable.getColumnModel()
-                .getColumn(2)
-                .setPreferredWidth(125);
-
-        machineTable.getColumnModel()
-                .getColumn(3)
-                .setPreferredWidth(150);
-
-        machineTable.getColumnModel()
-                .getColumn(4)
-                .setPreferredWidth(140);
-
-        machineModel.addTableModelListener(
-                e -> updateSelectionStatus()
-        );
+        styleTableHeader(machineTable);
+        machineTable.setAutoResizeMode(JTable.AUTO_RESIZE_SUBSEQUENT_COLUMNS);
+        setTableWidths(machineTable, new int[]{65, 195, 115, 125, 170, 100, 182, 160, 240, 200});
+        machineTable.getColumnModel().getColumn(0).setMaxWidth(75);
+        machineModel.addTableModelListener(e -> { if (!rebuildingTable) updateSelectionStatus(); });
+        machineTable.addMouseListener(new MouseAdapter() {
+            @Override public void mouseClicked(MouseEvent e) {
+                if (e.getClickCount() == 2 && machineTable.columnAtPoint(e.getPoint()) != 0) showRecordDetails(machineTable);
+            }
+        });
     }
 
     private static Color tableRowColor(
@@ -2402,158 +2674,313 @@ public final class LauncherAccess extends JFrame {
     }
 
     private void updateSelectionStatus() {
-
-        int selected = 0;
-
-        int count = machineModel.getRowCount();
-
+        if (rebuildingTable) return;
+        int selected = 0, eligibleSelected = 0;
+        int count = Math.min(machineModel.getRowCount(), lanRows.size());
         for (int row = 0; row < count; row++) {
-
-            if (Boolean.TRUE.equals(
-                    machineModel.getValueAt(row, 0))) {
-
+            if (Boolean.TRUE.equals(machineModel.getValueAt(row, 0))) {
                 selected++;
+                if (eligible(lanRows.get(row))) eligibleSelected++;
             }
         }
-
-        selectionStatus.setText(
-                selected + " machine(s) selected"
-        );
-
-        selectAll.setEnabled(count > 0);
-
-        selectAll.setSelected(
-                count > 0 && selected == count
-        );
-
-        // Network deployment remains disabled.
-        deployButton.setEnabled(
-                lanAdmin != null
-                && validatedDirectory != null
-                && NetworkShareManager.isNetworkPath(
-                        validatedDirectory.toString()
-                )
-                && selected > 0
-                && !shareBusy
-                && !deploymentBusy
-        );
+        boolean machinesTab = adminTabs.getSelectedIndex() != 1;
+        selectionStatus.setText(selected + " selected / " + eligibleSelected + " ready to configure");
+        selectAll.setEnabled(machinesTab && count > 0 && !deploymentBusy);
+        selectAll.setSelected(count > 0 && selected == count);
+        selectAll.setToolTipText("Select all visible machines, including offline records.");
+        deployButton.setEnabled(machinesTab && lanAdmin != null && validatedDirectory != null
+                && NetworkShareManager.isNetworkPath(validatedDirectory.toString())
+                && eligibleSelected > 0 && !shareBusy && !deploymentBusy);
+        deployButton.setToolTipText(selected > eligibleSelected
+                ? "Only selected online machines without pending deployments can be configured."
+                : "Apply configuration to selected online machines.");
+        machineTable.repaint();
     }
 
     // =====================================================
     // SMOOTH DARK SCROLLBAR
     // =====================================================
+    private static final int ADMIN_ROW_HEIGHT = 36;
+    private static final int ADMIN_VISIBLE_ROWS = 10;
+    private static final int ADMIN_HEADER_HEIGHT = 38;
+    private static final int SCROLL_SIZE = 12;
+
+    // Only the Admin body scrolls; the shared brand header and action footer stay fixed.
+    private static final class AdminScrollPanel extends JPanel implements Scrollable {
+        AdminScrollPanel() {
+            super(new BorderLayout(0, 14));
+            setOpaque(false);
+            setBorder(new EmptyBorder(0, 0, 0, 10));
+        }
+        @Override public Dimension getPreferredSize() {
+            Dimension d = super.getPreferredSize();
+            return new Dimension(Math.max(minimumContentWidth(), d.width), d.height);
+        }
+        @Override public Dimension getPreferredScrollableViewportSize() { return getPreferredSize(); }
+        @Override public boolean getScrollableTracksViewportWidth() {
+            return getParent() instanceof JViewport v && v.getWidth() >= minimumContentWidth();
+        }
+        private int minimumContentWidth() { return Math.max(1000, super.getMinimumSize().width); }
+        @Override public boolean getScrollableTracksViewportHeight() { return false; }
+        @Override public int getScrollableUnitIncrement(Rectangle r, int orientation, int direction) { return 32; }
+        @Override public int getScrollableBlockIncrement(Rectangle r, int orientation, int direction) {
+            return Math.max(32, (orientation == SwingConstants.VERTICAL ? r.height : r.width) - 32);
+        }
+    }
+
+    // Fit available width without squeezing headers; retain horizontal scrolling on narrow screens.
+    private static final class AdminTable extends JTable {
+        AdminTable(DefaultTableModel model) { super(model); }
+        private int preferredColumnsWidth() {
+            int width = 0;
+            for (int i = 0; i < getColumnCount(); i++) {
+                width += getColumnModel().getColumn(i).getPreferredWidth();
+            }
+            return width;
+        }
+        @Override public boolean getScrollableTracksViewportWidth() {
+            return getParent() instanceof JViewport v && v.getWidth() >= preferredColumnsWidth();
+        }
+        @Override public Dimension getPreferredSize() {
+            Dimension d = super.getPreferredSize();
+            if (!getScrollableTracksViewportWidth()) d.width = preferredColumnsWidth();
+            return d;
+        }
+    }
+
+    // At the table's vertical edge, continue scrolling the surrounding dashboard.
+    private static final class TableScrollPane extends JScrollPane {
+        TableScrollPane(JTable table) { super(table); }
+        @Override protected void processMouseWheelEvent(java.awt.event.MouseWheelEvent e) {
+            if (!e.isShiftDown() && e.getWheelRotation() != 0) {
+                JScrollBar bar = getVerticalScrollBar();
+                boolean atEdge = e.getWheelRotation() < 0
+                        ? bar.getValue() <= bar.getMinimum()
+                        : bar.getValue() + bar.getVisibleAmount() >= bar.getMaximum();
+                if (atEdge) {
+                    Container parent = getParent();
+                    while (parent != null && !(parent instanceof JScrollPane)) parent = parent.getParent();
+                    if (parent instanceof JScrollPane outer) {
+                        JScrollBar outerBar = outer.getVerticalScrollBar();
+                        outerBar.setValue(outerBar.getValue() + e.getWheelRotation() * 96);
+                        e.consume();
+                        return;
+                    }
+                }
+            }
+            super.processMouseWheelEvent(e);
+        }
+    }
+
+    private static void setTableWidths(JTable table, int[] widths) {
+        for (int i = 0; i < widths.length; i++) {
+            javax.swing.table.TableColumn col = table.getColumnModel().getColumn(i);
+            col.setMinWidth(widths[i]);
+            col.setPreferredWidth(widths[i]);
+        }
+    }
+
+    private static void styleTableHeader(JTable table) {
+        JTableHeader header = table.getTableHeader();
+        header.setOpaque(true);
+        header.setBackground(PANEL_ALT);
+        header.setForeground(TEXT);
+        header.setFont(new Font("SansSerif", Font.BOLD, 13));
+        header.setReorderingAllowed(false);
+        header.setPreferredSize(new Dimension(header.getPreferredSize().width, ADMIN_HEADER_HEIGHT));
+    }
+
+    private void configureTableScroll(JScrollPane scroll, JTable table) {
+        int rowsHeight = ADMIN_VISIBLE_ROWS * table.getRowHeight();
+        table.setPreferredScrollableViewportSize(new Dimension(1000, rowsHeight));
+        scroll.setBorder(new LineBorder(BORDER, 1));
+        scroll.setViewportBorder(null);
+        scroll.setBackground(PANEL);
+        scroll.getViewport().setBackground(PANEL);
+        scroll.setColumnHeaderView(table.getTableHeader());
+        scroll.getColumnHeader().setOpaque(true);
+        scroll.getColumnHeader().setBackground(PANEL_ALT);
+        scroll.setVerticalScrollBarPolicy(ScrollPaneConstants.VERTICAL_SCROLLBAR_ALWAYS);
+        scroll.setHorizontalScrollBarPolicy(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_ALWAYS);
+        for (String corner : new String[]{JScrollPane.UPPER_RIGHT_CORNER, JScrollPane.LOWER_RIGHT_CORNER,
+                JScrollPane.LOWER_LEFT_CORNER, JScrollPane.UPPER_LEFT_CORNER}) {
+            JPanel panel = new JPanel();
+            panel.setBackground(PANEL_ALT);
+            scroll.setCorner(corner, panel);
+        }
+        configureScrollBar(scroll);
+        // Reserve ten full real-row slots even when there are fewer or zero machine records.
+        Dimension size = new Dimension(1000, rowsHeight + ADMIN_HEADER_HEIGHT + SCROLL_SIZE + 2);
+        scroll.setPreferredSize(size);
+        scroll.setMinimumSize(new Dimension(0, size.height));
+    }
+
+    private static void styleFilterCombo(JComboBox<String> combo) {
+        combo.setFont(new Font("SansSerif", Font.PLAIN, 13));
+        combo.setOpaque(true);
+        combo.setBackground(PANEL_ALT);
+        combo.setForeground(TEXT);
+        combo.setBorder(new LineBorder(BORDER, 1));
+        combo.setUI(new javax.swing.plaf.basic.BasicComboBoxUI() {
+            @Override protected JButton createArrowButton() {
+                javax.swing.plaf.basic.BasicArrowButton button = new javax.swing.plaf.basic.BasicArrowButton(
+                        SwingConstants.SOUTH, PANEL_ALT, PANEL_ALT, TEXT, PANEL_ALT);
+                button.setBorder(new EmptyBorder(0, 0, 0, 0));
+                button.setFocusable(false);
+                return button;
+            }
+            @Override protected javax.swing.plaf.basic.ComboPopup createPopup() {
+                javax.swing.plaf.basic.BasicComboPopup popup = new javax.swing.plaf.basic.BasicComboPopup(comboBox) {
+                    @Override protected JScrollPane createScroller() {
+                        JScrollPane scroller = super.createScroller();
+                        scroller.setBorder(null);
+                        scroller.getViewport().setBackground(PANEL_ALT);
+                        styleScrollBar(scroller.getVerticalScrollBar());
+                        return scroller;
+                    }
+                };
+                popup.setBorder(new LineBorder(BORDER, 1));
+                popup.getList().setBackground(PANEL_ALT);
+                popup.getList().setForeground(TEXT);
+                popup.getList().setSelectionBackground(BLUE_HOVER);
+                popup.getList().setSelectionForeground(Color.WHITE);
+                return popup;
+            }
+            @Override public void paintCurrentValueBackground(Graphics g, Rectangle bounds, boolean focus) {
+                g.setColor(PANEL_ALT);
+                g.fillRect(bounds.x, bounds.y, bounds.width, bounds.height);
+            }
+        });
+        combo.setRenderer(new DefaultListCellRenderer() {
+            @Override public Component getListCellRendererComponent(JList<?> list, Object value, int index,
+                    boolean selected, boolean focus) {
+                super.getListCellRendererComponent(list, value, index, selected, false);
+                setOpaque(true);
+                setBackground(selected && index >= 0 ? BLUE_HOVER : PANEL_ALT);
+                setForeground(combo.isEnabled() ? TEXT : MUTED);
+                setFont(combo.getFont());
+                setBorder(new EmptyBorder(5, 6, 5, 6));
+                return this;
+            }
+        });
+        combo.setPreferredSize(new Dimension(combo.getItemCount() > 3 ? 145 : 105, 30));
+    }
+
+    private static void styleCheckBox(JCheckBox box) {
+        box.setFont(new Font("SansSerif", Font.PLAIN, 13));
+        box.setForeground(TEXT);
+        box.setFocusPainted(false);
+        box.setBorderPainted(false);
+        box.setContentAreaFilled(false);
+        box.setRolloverEnabled(false);
+        box.setIconTextGap(8);
+        box.setIcon(new CheckIcon(false, true));
+        box.setSelectedIcon(new CheckIcon(true, true));
+        box.setDisabledIcon(new CheckIcon(false, false));
+        box.setDisabledSelectedIcon(new CheckIcon(true, false));
+    }
+
+    private static final class CheckIcon implements Icon {
+        private final boolean checked, enabled;
+        CheckIcon(boolean checked, boolean enabled) { this.checked = checked; this.enabled = enabled; }
+        @Override public int getIconWidth() { return 19; }
+        @Override public int getIconHeight() { return 19; }
+        @Override public void paintIcon(Component c, Graphics g, int x, int y) {
+            Graphics2D g2 = (Graphics2D) g.create();
+            try {
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                g2.setColor(checked ? (enabled ? BLUE : new Color(59, 84, 118)) : BG);
+                g2.fillRoundRect(x+1, y+1, 17, 17, 5, 5);
+                g2.setColor(checked && enabled ? BLUE : enabled ? new Color(133, 153, 184) : new Color(76, 91, 117));
+                g2.drawRoundRect(x+1, y+1, 16, 16, 5, 5);
+                if (checked) {
+                    g2.setColor(enabled ? Color.WHITE : MUTED);
+                    g2.setStroke(new BasicStroke(2f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                    g2.drawPolyline(new int[]{x+5, x+8, x+14}, new int[]{y+10, y+13, y+6}, 3);
+                }
+            } finally { g2.dispose(); }
+        }
+    }
+
+    private void styleAdminTabs() {
+        adminTabs.setOpaque(true);
+        adminTabs.setBackground(BG);
+        adminTabs.setForeground(TEXT);
+        adminTabs.setFont(new Font("SansSerif", Font.BOLD, 13));
+        adminTabs.setUI(new javax.swing.plaf.basic.BasicTabbedPaneUI() {
+            @Override protected void installDefaults() {
+                super.installDefaults();
+                tabInsets = new Insets(10, 18, 10, 18);
+                selectedTabPadInsets = new Insets(0, 0, 0, 0);
+                tabAreaInsets = new Insets(0, 0, 5, 0);
+                contentBorderInsets = new Insets(0, 0, 0, 0);
+            }
+            @Override protected void paintTabBackground(Graphics g, int placement, int index,
+                    int x, int y, int w, int h, boolean selected) {
+                g.setColor(selected ? new Color(35, 65, 105) : PANEL_ALT);
+                g.fillRect(x, y, w, h);
+            }
+            @Override protected void paintTabBorder(Graphics g, int placement, int index,
+                    int x, int y, int w, int h, boolean selected) {
+                g.setColor(selected ? BLUE : BORDER);
+                g.drawRect(x, y, w - 1, h - 1);
+                if (selected) g.fillRect(x, y+h-3, w, 3);
+            }
+            @Override protected void paintContentBorder(Graphics g, int placement, int selectedIndex) { }
+            @Override protected void paintFocusIndicator(Graphics g, int placement, Rectangle[] rects,
+                    int index, Rectangle iconRect, Rectangle textRect, boolean selected) { }
+            @Override protected void paintText(Graphics g, int placement, Font font, FontMetrics metrics,
+                    int index, String title, Rectangle textRect, boolean selected) {
+                g.setFont(font);
+                g.setColor(selected ? TEXT : MUTED);
+                g.drawString(title, textRect.x, textRect.y + metrics.getAscent());
+            }
+        });
+    }
+
     private void configureScrollBar(JScrollPane scroll) {
-
         scroll.setWheelScrollingEnabled(true);
+        scroll.getViewport().setScrollMode(JViewport.BLIT_SCROLL_MODE);
+        styleScrollBar(scroll.getVerticalScrollBar());
+        styleScrollBar(scroll.getHorizontalScrollBar());
+    }
 
-        scroll.getViewport().setScrollMode(
-                JViewport.BLIT_SCROLL_MODE
-        );
-
-        JScrollBar scrollbar
-                = scroll.getVerticalScrollBar();
-
-        scrollbar.setUnitIncrement(28);
-        scrollbar.setBlockIncrement(180);
-
-        scrollbar.setPreferredSize(
-                new Dimension(9, 0)
-        );
-
-        scrollbar.setUI(
-                new javax.swing.plaf.basic.BasicScrollBarUI() {
-
-            @Override
-            protected void configureScrollBarColors() {
-
-                thumbColor = new Color(65, 86, 123);
+    private static void styleScrollBar(JScrollBar bar) {
+        bar.setBackground(PANEL);
+        bar.setUnitIncrement(32);
+        bar.setBlockIncrement(180);
+        bar.setUI(new javax.swing.plaf.basic.BasicScrollBarUI() {
+            @Override protected void configureScrollBarColors() {
+                thumbColor = new Color(80, 104, 145);
                 trackColor = PANEL;
             }
-
-            @Override
-            protected void paintThumb(
-                    Graphics g,
-                    JComponent c,
-                    Rectangle bounds
-            ) {
-
-                if (bounds.isEmpty()
-                        || !scrollbar.isEnabled()) {
-                    return;
-                }
-
-                Graphics2D g2
-                        = (Graphics2D) g.create();
-
-                g2.setRenderingHint(
-                        RenderingHints.KEY_ANTIALIASING,
-                        RenderingHints.VALUE_ANTIALIAS_ON
-                );
-
-                Color color = isDragging
-                        ? new Color(110, 145, 195)
-                        : isThumbRollover()
-                                ? new Color(85, 115, 160)
-                                : new Color(65, 86, 123);
-
-                g2.setColor(color);
-
-                g2.fillRoundRect(
-                        bounds.x + 1,
-                        bounds.y + 1,
-                        Math.max(1, bounds.width - 2),
-                        Math.max(1, bounds.height - 2),
-                        8,
-                        8
-                );
-
+            @Override protected void paintThumb(Graphics g, JComponent c, Rectangle bounds) {
+                if (bounds.isEmpty() || !bar.isEnabled()) return;
+                Graphics2D g2 = (Graphics2D) g.create();
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                g2.setColor(isDragging ? new Color(128, 161, 211)
+                        : isThumbRollover() ? new Color(105, 137, 185) : thumbColor);
+                g2.fillRoundRect(bounds.x+2, bounds.y+2, Math.max(1,bounds.width-4),
+                        Math.max(1,bounds.height-4), 8, 8);
                 g2.dispose();
             }
-
-            @Override
-            protected void paintTrack(
-                    Graphics g,
-                    JComponent c,
-                    Rectangle bounds
-            ) {
-
+            @Override protected void paintTrack(Graphics g, JComponent c, Rectangle bounds) {
                 g.setColor(PANEL);
-
-                g.fillRect(
-                        bounds.x,
-                        bounds.y,
-                        bounds.width,
-                        bounds.height
-                );
+                g.fillRect(bounds.x, bounds.y, bounds.width, bounds.height);
             }
-
-            @Override
-            protected JButton createDecreaseButton(
-                    int orientation
-            ) {
-                return zeroButton();
-            }
-
-            @Override
-            protected JButton createIncreaseButton(
-                    int orientation
-            ) {
-                return zeroButton();
-            }
-
+            @Override protected JButton createDecreaseButton(int orientation) { return zeroButton(); }
+            @Override protected JButton createIncreaseButton(int orientation) { return zeroButton(); }
             private JButton zeroButton() {
-
                 JButton button = new JButton();
-
                 Dimension zero = new Dimension(0, 0);
-
                 button.setPreferredSize(zero);
                 button.setMinimumSize(zero);
                 button.setMaximumSize(zero);
-
                 return button;
             }
         });
+        bar.setPreferredSize(bar.getOrientation() == SwingConstants.VERTICAL
+                ? new Dimension(SCROLL_SIZE, 0) : new Dimension(0, SCROLL_SIZE));
     }
 
     // =====================================================
@@ -2561,6 +2988,20 @@ public final class LauncherAccess extends JFrame {
     // =====================================================
     private void showScreen(String screen) {
 
+        if (ADMIN.equals(screen) && !adminScreen) {
+            homeBounds = getBounds();
+            adminScreen = true;
+            GraphicsConfiguration gc = getGraphicsConfiguration();
+            Rectangle screenBounds = new Rectangle(gc.getBounds());
+            Insets insets = Toolkit.getDefaultToolkit().getScreenInsets(gc);
+            screenBounds.x += insets.left; screenBounds.y += insets.top;
+            screenBounds.width -= insets.left + insets.right;
+            screenBounds.height -= insets.top + insets.bottom;
+            setBounds(screenBounds);
+        } else if (!ADMIN.equals(screen) && adminScreen) {
+            adminScreen = false;
+            if (homeBounds != null) setBounds(homeBounds);
+        }
         if (HOME.equals(screen)) {
             stopLanAdmin();
             usernameField.setText("");
@@ -2568,6 +3009,11 @@ public final class LauncherAccess extends JFrame {
             loginStatus.setText(" ");
         }
 
+        // Keep the standard access screens unchanged; move only Admin's outer
+        // scrollbar closer to the right edge of the desktop.
+        if (screens.getParent() instanceof JPanel root) {
+            root.setBorder(new EmptyBorder(16, 26, 16, ADMIN.equals(screen) ? 6 : 26));
+        }
         cardLayout.show(screens, screen);
 
         getRootPane().setDefaultButton(
